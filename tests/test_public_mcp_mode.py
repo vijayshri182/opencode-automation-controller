@@ -1,0 +1,443 @@
+"""Tests for PUBLIC_READ_ONLY MCP mode (isolated, no execution components)."""
+
+import json
+import logging
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from opencode_bridge.mcp_server import (
+    MCPServer,
+    MCPServerHTTP,
+    PUBLIC_TOOL_DEFINITIONS,
+    TOOL_DEFINITIONS,
+)
+from opencode_bridge.public_mcp_cli import build_public_server, PUBLIC_ALLOWED_TOOLS
+
+
+TOKEN = "public-test-token-123"
+SECRET = "super-secret-token-value"
+
+
+def make_public_mcp(token=TOKEN, rate_limit_requests=60, rate_limit_window_seconds=60.0):
+    mcp = MCPServer(
+        orchestrator=None,
+        token_provider=lambda: token,
+        allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS),
+        public_mode=True,
+    )
+    http = MCPServerHTTP(
+        mcp,
+        host="127.0.0.1",
+        port=0,
+        rate_limit_requests=rate_limit_requests,
+        rate_limit_window_seconds=rate_limit_window_seconds,
+    )
+    return mcp, http
+
+
+def start_server(http):
+    server = http.create_http_server()
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    return server
+
+
+def post_json(server, payload, token=None, path="/mcp"):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(body)
+        except Exception:
+            return e.code, {"raw": body}
+
+
+def get_json(server, path="/health", token=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", method="GET")
+    if token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(body)
+        except Exception:
+            return e.code, {"raw": body}
+
+
+def rpc(tool_name, arguments=None, req_id=1):
+    return {
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments or {}},
+        "id": req_id,
+    }
+
+
+# --- construction / mode safety -----------------------------------------
+
+def test_public_mode_rejects_non_loopback():
+    mcp = MCPServer(orchestrator=None, token_provider=lambda: TOKEN,
+                    allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS), public_mode=True)
+    with pytest.raises(Exception):
+        MCPServerHTTP(mcp, host="0.0.0.0", port=0)
+    with pytest.raises(Exception):
+        MCPServerHTTP(mcp, host="192.168.0.10", port=0)
+
+
+def test_public_mode_requires_token_fail_closed():
+    with pytest.raises(ValueError):
+        build_public_server(host="127.0.0.1", port=0, token="")
+
+
+def test_public_mode_rejects_execution_components():
+    with pytest.raises(ValueError):
+        MCPServer(orchestrator=object(), token_provider=lambda: TOKEN,
+                  allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS), public_mode=True)
+    with pytest.raises(ValueError):
+        MCPServer(orchestrator=None, token_provider=lambda: TOKEN, project_registry=object(),
+                  allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS), public_mode=True)
+    with pytest.raises(ValueError):
+        MCPServer(orchestrator=None, token_provider=lambda: TOKEN, project_reader=object(),
+                  allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS), public_mode=True)
+    with pytest.raises(ValueError):
+        MCPServer(orchestrator=None, token_provider=lambda: TOKEN, observer=object(),
+                  allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS), public_mode=True)
+    with pytest.raises(ValueError):
+        MCPServer(orchestrator=None, token_provider=lambda: TOKEN, research_executor=object(),
+                  allowed_tool_names=set(PUBLIC_ALLOWED_TOOLS), public_mode=True)
+
+
+def test_public_mode_rejects_non_public_allowlist():
+    with pytest.raises(ValueError):
+        MCPServer(orchestrator=None, token_provider=lambda: TOKEN,
+                  allowed_tool_names={"public_health", "submit_chatgpt_task"}, public_mode=True)
+
+
+# --- auth ----------------------------------------------------------------
+
+def test_missing_auth_rejected():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=None)
+        assert status == 401
+        assert body["error"] == "unauthorized"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+def test_invalid_auth_rejected():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token="wrong")
+        assert status == 401
+        assert body["error"] == "unauthorized"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+def test_health_requires_auth_in_public_mode():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = get_json(server, "/health", token=None)
+        assert status == 401
+        status2, body2 = get_json(server, "/health", token="wrong")
+        assert status2 == 401
+        status3, body3 = get_json(server, "/health", token=TOKEN)
+        assert status3 == 200
+        assert body3["ok"] is True
+        assert body3["mode"] == "public_read_only"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+# --- tool listing / allowlist -------------------------------------------
+
+def test_tools_list_exposes_exactly_two_public_tools():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=TOKEN)
+        assert status == 200
+        names = [t["name"] for t in body["result"]["tools"]]
+        assert names == ["public_health", "public_echo_message"]
+    finally:
+        server.shutdown(); server.server_close()
+
+
+@pytest.mark.parametrize("tool_name", [t["name"] for t in TOOL_DEFINITIONS])
+def test_existing_mutating_or_sensitive_tools_denied(tool_name):
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, rpc(tool_name, {}, req_id=99), token=TOKEN)
+        assert status == 200
+        result = json.loads(body["result"]["content"][0]["text"])
+        assert result["ok"] is False
+        assert result["reason"] == "tool_not_allowed"
+        assert body["result"]["isError"] is True
+    finally:
+        server.shutdown(); server.server_close()
+
+
+def test_unknown_tool_denied():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, rpc("totally_unknown_tool", {}, req_id=100), token=TOKEN)
+        result = json.loads(body["result"]["content"][0]["text"])
+        assert result["reason"] == "tool_not_allowed"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+# --- invalid requests ----------------------------------------------------
+
+def test_invalid_jsonrpc_rejected():
+    mcp, _ = make_public_mcp()
+    resp = mcp.handle_rpc("nope", {}, 1)
+    assert resp["error"]["code"] == -32601
+
+
+def test_invalid_params_rejected():
+    mcp, _ = make_public_mcp()
+    resp = mcp.handle_rpc("tools/call", "not-an-object", 2)
+    assert resp["error"]["code"] == -32602
+
+
+def test_invalid_json_body_rejected():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_port}/mcp",
+            data=b"{not json",
+            method="POST",
+        )
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", f"Bearer {TOKEN}")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            assert False, "expected 400"
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+            body = json.loads(e.read().decode("utf-8"))
+            assert body["error"] == "invalid_json"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+# --- oversized body / rate limiting -------------------------------------
+
+def test_oversized_body_rejected():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        huge = json.dumps({"jsonrpc": "2.0", "method": "tools/list", "id": 1, "pad": "x" * 70000}).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp", data=huge, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", f"Bearer {TOKEN}")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            assert False, "expected 413"
+        except urllib.error.HTTPError as e:
+            assert e.code == 413
+    finally:
+        server.shutdown(); server.server_close()
+
+
+def test_rate_limiting_works():
+    _, http = make_public_mcp(rate_limit_requests=3, rate_limit_window_seconds=60.0)
+    server = start_server(http)
+    try:
+        for i in range(3):
+            status, _ = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": i}, token=TOKEN)
+            assert status == 200
+        status, body = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 99}, token=TOKEN)
+        assert status == 429
+        assert body["error"] == "rate_limited"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+# --- public tools --------------------------------------------------------
+
+def test_public_health_returns_minimal_static_info():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, rpc("public_health", {}, req_id=10), token=TOKEN)
+        assert status == 200
+        result = json.loads(body["result"]["content"][0]["text"])
+        assert result == {"ok": True, "mode": "public_read_only", "service": "opencode-controller-public", "mcp": True}
+    finally:
+        server.shutdown(); server.server_close()
+
+
+def test_public_echo_message_happy_path():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, rpc("public_echo_message", {
+            "message": "hello canary",
+            "nonce": "n-123",
+            "channel": "chatgpt_mcp_canary",
+        }, req_id=11), token=TOKEN)
+        result = json.loads(body["result"]["content"][0]["text"])
+        assert result["ok"] is True
+        assert result["ack"] is True
+        assert result["nonce"] == "n-123"
+        assert result["channel"] == "chatgpt_mcp_canary"
+        assert result["received_chars"] == len("hello canary")
+        assert result["mode"] == "public_read_only"
+    finally:
+        server.shutdown(); server.server_close()
+
+
+@pytest.mark.parametrize("args,err", [
+    ({"nonce": "n", "channel": "chatgpt_mcp_canary"}, "missing_required_fields"),
+    ({"message": "hi", "channel": "chatgpt_mcp_canary"}, "missing_required_fields"),
+    ({"message": "hi", "nonce": "n"}, "missing_required_fields"),
+    ({"message": "hi", "nonce": "n", "channel": "wrong"}, "invalid_channel"),
+    ({"message": "", "nonce": "n", "channel": "chatgpt_mcp_canary"}, "invalid_message"),
+    ({"message": "x" * 257, "nonce": "n", "channel": "chatgpt_mcp_canary"}, "invalid_message"),
+    ({"message": "hi", "nonce": "n" * 65, "channel": "chatgpt_mcp_canary"}, "invalid_nonce"),
+    ({"message": "hi", "nonce": "n", "channel": "chatgpt_mcp_canary", "extra": "x"}, "unknown_fields"),
+    ({"message": 1, "nonce": "n", "channel": "chatgpt_mcp_canary"}, "invalid_message"),
+])
+def test_public_echo_message_rejects_invalid_input(args, err):
+    mcp, _ = make_public_mcp()
+    resp = mcp.handle_rpc("tools/call", {"name": "public_echo_message", "arguments": args}, 50)
+    result = json.loads(resp["result"]["content"][0]["text"])
+    assert result["ok"] is False
+    assert result["reason"] == "invalid_arguments"
+    assert err in result["errors"]
+
+
+def test_public_health_rejects_arguments():
+    mcp, _ = make_public_mcp()
+    resp = mcp.handle_rpc("tools/call", {"name": "public_health", "arguments": {"x": 1}}, 51)
+    result = json.loads(resp["result"]["content"][0]["text"])
+    assert result["ok"] is False
+    assert result["reason"] == "invalid_arguments"
+
+
+# --- no side effects / no execution components --------------------------
+
+def test_public_mode_has_no_execution_components():
+    mcp, _ = make_public_mcp()
+    assert mcp.orchestrator is None
+    assert mcp.project_registry is None
+    assert mcp.project_reader is None
+    assert mcp.observer is None
+    assert mcp.research_executor is None
+    assert mcp.public_mode is True
+    assert mcp.allowed_tool_names == {"public_health", "public_echo_message"}
+
+
+def test_echo_call_produces_no_files_or_db(tmp_path, monkeypatch):
+    # Ensure no DB/executor/observer classes are touched by guarding common constructors.
+    import opencode_bridge.db as dbmod
+    import opencode_bridge.research_executor as rexmod
+
+    def boom(*a, **k):
+        raise AssertionError("execution/persistence component should not be constructed")
+
+    monkeypatch.setattr(dbmod, "BridgeDB", boom)
+    monkeypatch.setattr(rexmod, "ResearchExecutor", boom)
+
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        status, body = post_json(server, rpc("public_echo_message", {
+            "message": "hello", "nonce": "n1", "channel": "chatgpt_mcp_canary"
+        }, req_id=60), token=TOKEN)
+        assert status == 200
+        result = json.loads(body["result"]["content"][0]["text"])
+        assert result["ok"] is True
+        # no files created in tmp_path
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        server.shutdown(); server.server_close()
+
+
+# --- logging / error safety ---------------------------------------------
+
+def test_logs_and_errors_do_not_expose_token_or_body(caplog):
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        with caplog.at_level(logging.INFO, logger="opencode_bridge.mcp_server"):
+            status, body = post_json(server, rpc("public_health", {}, req_id=70), token=TOKEN)
+            assert status == 200
+            # also trigger denied + invalid auth
+            post_json(server, rpc("submit_chatgpt_task", {"message_content": "secret-body"}, req_id=71), token=TOKEN)
+            post_json(server, rpc("public_health", {}, req_id=72), token="wrong-token")
+
+        all_logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert TOKEN not in all_logs
+        assert "wrong-token" not in all_logs
+        assert "secret-body" not in all_logs
+        assert "Authorization" not in all_logs
+    finally:
+        server.shutdown(); server.server_close()
+
+
+# --- coexistence / local mode unchanged ---------------------------------
+
+def test_public_instance_can_coexist_on_separate_port():
+    _, http = make_public_mcp()
+    server = start_server(http)
+    try:
+        assert server.server_port != 8799
+        status, body = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=TOKEN)
+        assert status == 200
+    finally:
+        server.shutdown(); server.server_close()
+
+
+def test_existing_local_mode_tools_list_unchanged():
+    # Local/default mode (no allowlist, not public) still exposes full tool registry.
+    mcp = MCPServer(orchestrator=None, token_provider=lambda: TOKEN)
+    resp = mcp.handle_rpc("tools/list", {}, 1)
+    names = [t["name"] for t in resp["result"]["tools"]]
+    assert "submit_chatgpt_task" in names
+    assert "approve_chatgpt_task" in names
+    assert "public_health" not in names
+    assert "public_echo_message" not in names
+
+
+def test_existing_local_mode_auth_and_health_behavior_unchanged():
+    # Existing local mode should keep unauthenticated /health and auth-protected /mcp.
+    mcp = MCPServer(orchestrator=None, token_provider=lambda: TOKEN)
+    http = MCPServerHTTP(mcp, host="127.0.0.1", port=0)
+    server = start_server(http)
+    try:
+        status, body = get_json(server, "/health", token=None)
+        assert status == 200
+        assert body == {"ok": True, "service": "mcp_server"}
+        status2, _ = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=None)
+        assert status2 == 401
+        status3, body3 = post_json(server, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=TOKEN)
+        assert status3 == 200
+    finally:
+        server.shutdown(); server.server_close()
