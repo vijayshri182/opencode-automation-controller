@@ -2,8 +2,10 @@ import os
 from pathlib import Path
 
 # Load local .env (gitignored) if present, without overriding existing env.
+# Public-safe mode must not load .env or inherit local execution secrets/config by accident.
+_SKIP_DOTENV = os.environ.get("OPENCODE_SKIP_DOTENV", "").strip().lower() in ("1", "true", "yes")
 _env_path = Path(__file__).resolve().parent.parent.parent / ".env"
-if _env_path.exists():
+if (not _SKIP_DOTENV) and _env_path.exists():
     try:
         for _line in _env_path.read_text(encoding="utf-8").splitlines():
             _line = _line.strip()
@@ -52,6 +54,21 @@ def opencode_username() -> str:
 
 def mcp_auth_token() -> str:
     return os.environ.get("MCP_AUTH_TOKEN", "")
+
+
+def public_mcp_auth_token() -> str:
+    """Dedicated authentication token for PUBLIC_READ_ONLY MCP mode.
+
+    Contract (fail-closed):
+    - Public mode reads ONLY PUBLIC_MCP_AUTH_TOKEN.
+    - Callers must send: Authorization: Bearer <PUBLIC_MCP_AUTH_TOKEN>
+    - Missing/empty token => authentication fails (server refuses requests).
+    - Local MCP_AUTH_TOKEN is intentionally NOT accepted in public mode.
+    """
+    return os.environ.get("PUBLIC_MCP_AUTH_TOKEN", "")
+
+
+PUBLIC_MCP_DEFAULT_PORT = 8797
 
 
 def use_mock_adapter() -> bool:

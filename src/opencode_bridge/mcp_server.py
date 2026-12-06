@@ -20,7 +20,7 @@ import logging
 import os
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .controller_api import MAX_BODY_BYTES, LOOPBACK_HOSTS, ControllerAPIError, create_server as _unused
 from .controller_api import controller_api_token, LOOPBACK_BIND, DEFAULT_PORT
@@ -248,22 +248,63 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
 ]
 
+PUBLIC_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "name": "public_health",
+        "description": "Minimal static health/mode check for public-safe MCP canary. No internal state, no workspace access.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "public_echo_message",
+        "description": "Harmless stateless canary echo. Validates input and returns bounded acknowledgement only; no persistence or execution.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "minLength": 1, "maxLength": 256},
+                "nonce": {"type": "string", "minLength": 1, "maxLength": 64},
+                "channel": {"type": "string", "const": "chatgpt_mcp_canary"},
+            },
+            "required": ["message", "nonce", "channel"],
+            "additionalProperties": False,
+        },
+    },
+]
+
 
 class MCPServer:
     """Thin MCP adapter over the existing MissionOrchestrator.
 
     ``orchestrator`` is the existing :class:`MissionOrchestrator` instance.
     ``token_provider`` is injectable for tests.
+
+    Public-safe mode:
+    - allowed_tool_names restricts both tools/list and tools/call (defense in depth).
+    - public_mode=True disables all execution/mutation handlers and uses only static
+      harmless handlers. Orchestrator/registry/reader/observer/research_executor must
+      be absent.
     """
 
-    def __init__(self, orchestrator, token_provider=None, project_registry=None, project_reader=None,
-                 observer=None, research_executor=None):
+    def __init__(self, orchestrator=None, token_provider=None, project_registry=None, project_reader=None,
+                 observer=None, research_executor=None, allowed_tool_names: Optional[Set[str]] = None,
+                 public_mode: bool = False):
         self.orchestrator = orchestrator
         self._token_provider = token_provider or controller_api_token
         self.project_registry = project_registry
         self.project_reader = project_reader
         self.observer = observer
         self.research_executor = research_executor
+        self.public_mode = bool(public_mode)
+        self.allowed_tool_names = set(allowed_tool_names) if allowed_tool_names is not None else None
+        if self.public_mode:
+            # Fail closed: public mode must not have execution-capable components.
+            if any(v is not None for v in (self.orchestrator, self.project_registry, self.project_reader,
+                                           self.observer, self.research_executor)):
+                raise ValueError("public_mode forbids orchestrator/registry/reader/observer/research_executor")
+            if not self.allowed_tool_names:
+                raise ValueError("public_mode requires explicit allowed_tool_names")
+            forbidden = set(self.allowed_tool_names) - {t["name"] for t in PUBLIC_TOOL_DEFINITIONS}
+            if forbidden:
+                raise ValueError(f"public_mode allows only public tools; forbidden: {sorted(forbidden)}")
 
     def _auth_ok(self, headers: dict) -> bool:
         expected = self._token_provider() or ""
@@ -275,6 +316,19 @@ class MCPServer:
         import hmac
         return bool(supplied) and hmac.compare_digest(supplied, expected)
 
+    def _tool_definitions(self) -> List[Dict[str, Any]]:
+        defs = PUBLIC_TOOL_DEFINITIONS if self.public_mode else TOOL_DEFINITIONS
+        if self.allowed_tool_names is None:
+            return defs
+        return [t for t in defs if t["name"] in self.allowed_tool_names]
+
+    def _is_tool_allowed(self, name: str) -> bool:
+        if self.allowed_tool_names is None:
+            # local default: only tools in the active registry
+            registry = PUBLIC_TOOL_DEFINITIONS if self.public_mode else TOOL_DEFINITIONS
+            return any(t["name"] == name for t in registry)
+        return name in self.allowed_tool_names
+
     # -- JSON-RPC dispatch ---------------------------------------------
 
     def handle_rpc(self, method: str, params: Any, req_id: Any) -> Dict[str, Any]:
@@ -284,31 +338,90 @@ class MCPServer:
                 return self._ok(req_id, {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "opencode-controller", "version": "1.0.0"},
+                    "serverInfo": {"name": "opencode-controller-public" if self.public_mode else "opencode-controller",
+                                   "version": "1.0.0"},
                 })
             if method == "notifications/initialized":
                 return None  # notification, no response
             if method == "tools/list":
-                return self._ok(req_id, {"tools": TOOL_DEFINITIONS})
+                return self._ok(req_id, {"tools": self._tool_definitions()})
             if method == "tools/call":
                 if not isinstance(params, dict):
                     return self._err(req_id, -32602, "params must be an object")
                 name = params.get("name")
                 args = params.get("arguments") or {}
+                if not isinstance(name, str) or not name:
+                    return self._err(req_id, -32602, "tool name required")
                 if not isinstance(args, dict):
                     return self._err(req_id, -32602, "arguments must be an object")
+                if not self._is_tool_allowed(name):
+                    logger.warning("mcp denied tool call (not allowed)")
+                    return self._ok(req_id, {
+                        "content": [{"type": "text", "text": json.dumps({"ok": False, "reason": "tool_not_allowed"})}],
+                        "isError": True,
+                    })
                 result = self._call_tool(name, args)
                 return self._ok(req_id, {
                     "content": [{"type": "text", "text": json.dumps(result, default=str)}],
                     "isError": not result.get("ok", True) if isinstance(result, dict) else False,
                 })
             return self._err(req_id, -32601, f"method not found: {method}")
-        except Exception as exc:
-            logger.error("mcp handler error: %s", type(exc).__name__)
+        except Exception:
+            logger.error("mcp handler error")
             return self._err(req_id, -32603, "internal error")
 
+    def _call_public_tool(self, name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if name == "public_health":
+            if args:
+                return {"ok": False, "reason": "invalid_arguments", "errors": ["no arguments allowed"]}
+            return {"ok": True, "mode": "public_read_only", "service": "opencode-controller-public", "mcp": True}
+        if name == "public_echo_message":
+            return self._public_echo_message(args)
+        return None
+
+    def _public_echo_message(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        allowed_keys = {"message", "nonce", "channel"}
+        unknown = sorted(set(args.keys()) - allowed_keys)
+        if unknown:
+            return {"ok": False, "reason": "invalid_arguments", "errors": ["unknown_fields"]}
+        missing = [k for k in ("message", "nonce", "channel") if k not in args]
+        if missing:
+            return {"ok": False, "reason": "invalid_arguments", "errors": ["missing_required_fields"]}
+        message = args.get("message")
+        nonce = args.get("nonce")
+        channel = args.get("channel")
+        if not isinstance(message, str) or not (1 <= len(message) <= 256):
+            return {"ok": False, "reason": "invalid_arguments", "errors": ["invalid_message"]}
+        if not isinstance(nonce, str) or not (1 <= len(nonce) <= 64):
+            return {"ok": False, "reason": "invalid_arguments", "errors": ["invalid_nonce"]}
+        if channel != "chatgpt_mcp_canary":
+            return {"ok": False, "reason": "invalid_arguments", "errors": ["invalid_channel"]}
+        # Harmless stateless acknowledgement only. No persistence, no execution, no workspace access.
+        return {
+            "ok": True,
+            "mode": "public_read_only",
+            "tool": "public_echo_message",
+            "ack": True,
+            "nonce": nonce,
+            "channel": channel,
+            "received_chars": len(message),
+        }
+
     def _call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        # Public mode: only static harmless handlers.
+        if self.public_mode:
+            result = self._call_public_tool(name, args)
+            if result is not None:
+                return result
+            return {"ok": False, "reason": "tool_not_allowed"}
+
+        public = self._call_public_tool(name, args)
+        if public is not None:
+            return public
+
         o = self.orchestrator
+        if o is None:
+            return {"ok": False, "reason": "orchestrator_not_configured"}
         if name == "controller_health":
             try:
                 report = o.status_report()
@@ -639,52 +752,110 @@ class MCPServer:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+class _SimpleRateLimiter:
+    """Small in-memory fixed-window rate limiter (per client key)."""
+
+    def __init__(self, max_requests: int = 60, window_seconds: float = 60.0):
+        self.max_requests = max(1, int(max_requests))
+        self.window_seconds = float(window_seconds)
+        self._hits: Dict[str, List[float]] = {}
+        import threading as _threading
+        self._lock = _threading.Lock()
+
+    def allow(self, key: str, now: Optional[float] = None) -> bool:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - self.window_seconds
+        with self._lock:
+            hits = [t for t in self._hits.get(key, []) if t >= cutoff]
+            if len(hits) >= self.max_requests:
+                self._hits[key] = hits
+                return False
+            hits.append(ts)
+            self._hits[key] = hits
+            return True
+
+
 class MCPServerHTTP:
     """HTTP wrapper around MCPServer for Streamable HTTP transport."""
 
-    def __init__(self, mcp_server: MCPServer, host: str = "127.0.0.1", port: int = 8799):
+    def __init__(self, mcp_server: MCPServer, host: str = "127.0.0.1", port: int = 8799,
+                 rate_limit_requests: int = 60, rate_limit_window_seconds: float = 60.0):
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise ControllerAPIError(f"host must be loopback; got {host!r}")
         self.mcp = mcp_server
         self.host = host
         self.port = port
+        self.rate_limiter = _SimpleRateLimiter(rate_limit_requests, rate_limit_window_seconds)
 
     def create_http_server(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         mcp = self.mcp
+        rate_limiter = self.rate_limiter
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def log_message(self, fmt, *args):
-                logger.info("mcp %s %s", getattr(self, "command", "-"), getattr(self, "path", "-"))
+                # Safe logging: method/path/status only. Never log headers, bodies, or tokens.
+                logger.info("mcp %s %s %s", getattr(self, "command", "-"), getattr(self, "path", "-"), getattr(self, "_last_status", "-"))
+
+            def _client_key(self) -> str:
+                addr = getattr(self, "client_address", None)
+                if isinstance(addr, (tuple, list)) and addr:
+                    return str(addr[0])
+                return "unknown"
 
             def _send(self, status, payload):
                 data = json.dumps(payload, default=str).encode("utf-8")
+                self._last_status = status
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(data)
 
-            def do_POST(self):
-                if self.path != MCP_ENDPOINT:
-                    # Drain body before 404 to avoid connection reset under load.
+            def _drain_body(self) -> int:
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except Exception:
+                    return 0
+                if 0 < length <= MAX_BODY_BYTES:
                     try:
-                        length = int(self.headers.get("Content-Length", "0") or "0")
-                        if 0 < length <= MAX_BODY_BYTES:
-                            self.rfile.read(length)
+                        self.rfile.read(length)
                     except Exception:
                         pass
+                return length
+
+            def _rate_limited(self) -> bool:
+                if not rate_limiter.allow(self._client_key()):
+                    self._send(429, {"error": "rate_limited"})
+                    return True
+                return False
+
+            def do_POST(self):
+                if self.path != MCP_ENDPOINT:
+                    self._drain_body()
                     self._send(404, {"error": "not_found"})
+                    return
+                if self._rate_limited():
+                    self._drain_body()
                     return
                 # Auth
                 if not mcp._auth_ok({k: v for k, v in self.headers.items()}):
+                    self._drain_body()
                     self._send(401, {"error": "unauthorized"})
                     return
                 # Read body
-                length = int(self.headers.get("Content-Length", "0") or "0")
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except Exception:
+                    self._send(400, {"error": "invalid_content_length"})
+                    return
+                if length < 0:
+                    self._send(400, {"error": "invalid_content_length"})
+                    return
                 if length > MAX_BODY_BYTES:
                     to_drain = min(length, MAX_BODY_BYTES + 4096)
                     remaining = to_drain
@@ -702,11 +873,6 @@ class MCPServerHTTP:
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     self._send(400, {"error": "invalid_json"})
                     return
-                if not isinstance(req, dict):
-                    self._send(400, {"error": "invalid_request"})
-                    return
-
-                # Handle single request or batch
                 if isinstance(req, list):
                     responses = []
                     for r in req:
@@ -717,6 +883,9 @@ class MCPServerHTTP:
                         self._send(200, responses)
                     else:
                         self._send(204, {})
+                    return
+                if not isinstance(req, dict):
+                    self._send(400, {"error": "invalid_request"})
                     return
                 resp = self._handle_one(req)
                 if resp is None:
@@ -731,7 +900,7 @@ class MCPServerHTTP:
                 method = req.get("method")
                 params = req.get("params")
                 req_id = req.get("id")
-                if jsonrpc != "2.0" or not method:
+                if jsonrpc != "2.0" or not isinstance(method, str) or not method:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "invalid request"}}
                 # Notification (no id) -> no response
                 if req_id is None and method.startswith("notifications/"):
@@ -741,6 +910,14 @@ class MCPServerHTTP:
 
             def do_GET(self):
                 if self.path == "/health":
+                    if getattr(mcp, "public_mode", False):
+                        if self._rate_limited():
+                            return
+                        if not mcp._auth_ok({k: v for k, v in self.headers.items()}):
+                            self._send(401, {"error": "unauthorized"})
+                            return
+                        self._send(200, {"ok": True, "service": "mcp_server_public", "mode": "public_read_only"})
+                        return
                     self._send(200, {"ok": True, "service": "mcp_server"})
                 else:
                     self._send(404, {"error": "not_found"})
