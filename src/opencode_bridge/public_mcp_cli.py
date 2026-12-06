@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 
 # Prevent local .env loading before config is imported by any module.
-os.environ.setdefault("OPENCODE_SKIP_DOTENV", "1")
+# Must be unconditional: public mode cannot inherit a caller-provided false value.
+os.environ["OPENCODE_SKIP_DOTENV"] = "1"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

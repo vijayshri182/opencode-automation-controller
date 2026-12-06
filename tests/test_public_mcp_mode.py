@@ -441,3 +441,109 @@ def test_existing_local_mode_auth_and_health_behavior_unchanged():
         assert status3 == 200
     finally:
         server.shutdown(); server.server_close()
+
+# --- dotenv isolation regression ----------------------------------------
+
+import os
+import subprocess
+
+
+def _run_py(code: str, env: dict, cwd: str) -> subprocess.CompletedProcess:
+    e = os.environ.copy()
+    e.update(env)
+    return subprocess.run([sys.executable, "-c", code], cwd=cwd, env=e, capture_output=True, text=True, timeout=30)
+
+
+def test_public_entrypoint_forces_dotenv_skip_when_preexisting_false(tmp_path):
+    # Simulate caller environment that tries to disable skip.
+    src = Path(__file__).resolve().parent.parent / "src"
+    code = (
+        "import os,sys;"
+        f"sys.path.insert(0, r'{src}');"
+        "import opencode_bridge.public_mcp_cli as m;"
+        "print(os.environ.get('OPENCODE_SKIP_DOTENV'))"
+    )
+    r = _run_py(code, {"OPENCODE_SKIP_DOTENV": "0"}, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "1"
+
+
+def test_public_entrypoint_sets_dotenv_skip_when_unset(tmp_path):
+    src = Path(__file__).resolve().parent.parent / "src"
+    code = (
+        "import os,sys;"
+        "os.environ.pop('OPENCODE_SKIP_DOTENV', None);"
+        f"sys.path.insert(0, r'{src}');"
+        "import opencode_bridge.public_mcp_cli as m;"
+        "print(os.environ.get('OPENCODE_SKIP_DOTENV'))"
+    )
+    # Pass empty value then pop in subprocess to simulate unset.
+    r = _run_py(code, {"OPENCODE_SKIP_DOTENV": ""}, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "1"
+
+
+def test_public_mode_does_not_import_dotenv_sentinel(tmp_path):
+    # Build an isolated fake package layout so config.py resolves .env to tmp_path/.env.
+    # The .env contains only a harmless sentinel key (no real secrets).
+    pkg = tmp_path / "pkg" / "opencode_bridge"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    real_config = Path(__file__).resolve().parent.parent / "src" / "opencode_bridge" / "config.py"
+    (pkg / "config.py").write_text(real_config.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / ".env").write_text("PUBLIC_MODE_SENTINEL=loaded\n", encoding="utf-8")
+
+    code = (
+        "import os,sys;"
+        "os.environ['OPENCODE_SKIP_DOTENV']='1';"
+        "os.environ.pop('PUBLIC_MODE_SENTINEL', None);"
+        f"sys.path.insert(0, r'{tmp_path / 'pkg'}');"
+        "import opencode_bridge.config as c;"
+        "print(os.environ.get('PUBLIC_MODE_SENTINEL'))"
+    )
+    r = _run_py(code, {}, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "None"
+
+
+def test_local_mode_dotenv_behavior_unchanged_loads_when_not_skipped(tmp_path):
+    # Proves normal/local default behavior still loads .env when skip is not set.
+    pkg = tmp_path / "pkg" / "opencode_bridge"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    real_config = Path(__file__).resolve().parent.parent / "src" / "opencode_bridge" / "config.py"
+    (pkg / "config.py").write_text(real_config.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / ".env").write_text("LOCAL_MODE_SENTINEL=loaded\n", encoding="utf-8")
+
+    code = (
+        "import os,sys;"
+        "os.environ.pop('OPENCODE_SKIP_DOTENV', None);"
+        "os.environ.pop('LOCAL_MODE_SENTINEL', None);"
+        f"sys.path.insert(0, r'{tmp_path / 'pkg'}');"
+        "import opencode_bridge.config as c;"
+        "print(os.environ.get('LOCAL_MODE_SENTINEL'))"
+    )
+    r = _run_py(code, {}, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "loaded"
+
+
+def test_local_mode_dotenv_does_not_override_existing_env(tmp_path):
+    pkg = tmp_path / "pkg" / "opencode_bridge"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    real_config = Path(__file__).resolve().parent.parent / "src" / "opencode_bridge" / "config.py"
+    (pkg / "config.py").write_text(real_config.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / ".env").write_text("LOCAL_MODE_SENTINEL=from_dotenv\n", encoding="utf-8")
+
+    code = (
+        "import os,sys;"
+        "os.environ.pop('OPENCODE_SKIP_DOTENV', None);"
+        "os.environ['LOCAL_MODE_SENTINEL']='already_set';"
+        f"sys.path.insert(0, r'{tmp_path / 'pkg'}');"
+        "import opencode_bridge.config as c;"
+        "print(os.environ.get('LOCAL_MODE_SENTINEL'))"
+    )
+    r = _run_py(code, {}, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "already_set"
