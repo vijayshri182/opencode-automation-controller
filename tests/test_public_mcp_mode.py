@@ -547,3 +547,231 @@ def test_local_mode_dotenv_does_not_override_existing_env(tmp_path):
     r = _run_py(code, {}, cwd=str(tmp_path))
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "already_set"
+
+# --- end-to-end subprocess acceptance (actual entrypoint) ----------------
+
+import signal
+import time as _time
+
+
+def _start_public_cli_subprocess(*, env_overrides: dict, args: list[str] | None = None, cwd: str | None = None):
+    """Start the actual public_mcp_cli entrypoint as a subprocess. Returns (proc, base_url_or_none, stdout_lines)."""
+    src = Path(__file__).resolve().parent.parent / "src"
+    e = os.environ.copy()
+    # Prevent leakage of real local secrets into the public subprocess; set only what test needs.
+    for k in list(e.keys()):
+        if k.upper() in {"MCP_AUTH_TOKEN", "PUBLIC_MCP_AUTH_TOKEN", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"}:
+            e.pop(k, None)
+    e["PYTHONPATH"] = str(src) + (os.pathsep + e["PYTHONPATH"] if e.get("PYTHONPATH") else "")
+    e["PYTHONUNBUFFERED"] = "1"
+    e.update(env_overrides)
+    cmd = [sys.executable, "-u", "-m", "opencode_bridge.public_mcp_cli"] + (args or ["--host", "127.0.0.1", "--port", "0"])
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd or str(Path(__file__).resolve().parent.parent),
+        env=e,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc
+
+
+def _wait_for_port(proc: subprocess.Popen, timeout: float = 10.0) -> int:
+    deadline = _time.time() + timeout
+    out = ""
+    while _time.time() < deadline:
+        if proc.poll() is not None:
+            rest = (proc.stdout.read() or "") + (proc.stderr.read() or "")
+            raise RuntimeError(f"process exited early code={proc.returncode} output={out + rest}")
+        line = proc.stdout.readline()
+        if line:
+            out += line
+            # expected: "Public-safe MCP server starting on http://127.0.0.1:PORT"
+            if "http://127.0.0.1:" in line:
+                port = int(line.strip().rsplit(":", 1)[-1])
+                return port
+        else:
+            _time.sleep(0.05)
+    raise RuntimeError(f"timeout waiting for port; output={out}")
+
+
+def _stop_proc(proc: subprocess.Popen):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+    # drain pipes
+    try:
+        if proc.stdout:
+            proc.stdout.close()
+    except Exception:
+        pass
+    try:
+        if proc.stderr:
+            proc.stderr.close()
+    except Exception:
+        pass
+
+
+def _http_post_json(port: int, payload: dict, token: str | None = None, path: str = "/mcp"):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(body)
+        except Exception:
+            return e.code, {"raw": body}
+
+
+def _http_get_json(port: int, path: str = "/health", token: str | None = None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="GET")
+    if token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(body)
+        except Exception:
+            return e.code, {"raw": body}
+
+
+def test_e2e_public_cli_missing_token_fails_closed(tmp_path):
+    proc = _start_public_cli_subprocess(env_overrides={"PUBLIC_MCP_AUTH_TOKEN": ""}, cwd=str(tmp_path))
+    try:
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode != 0
+        assert "PUBLIC_MCP_AUTH_TOKEN is required" in (out + err)
+    finally:
+        _stop_proc(proc)
+
+
+def test_e2e_public_cli_rejects_non_loopback(tmp_path):
+    proc = _start_public_cli_subprocess(
+        env_overrides={"PUBLIC_MCP_AUTH_TOKEN": "tok"},
+        args=["--host", "0.0.0.0", "--port", "0"],
+        cwd=str(tmp_path),
+    )
+    try:
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode != 0
+        assert "loopback" in (out + err).lower()
+    finally:
+        _stop_proc(proc)
+
+
+def test_e2e_public_cli_authenticated_flow_and_rejections(tmp_path):
+    token = "e2e-public-token"
+    proc = _start_public_cli_subprocess(env_overrides={"PUBLIC_MCP_AUTH_TOKEN": token}, cwd=str(tmp_path))
+    try:
+        port = _wait_for_port(proc)
+        # unauthenticated health rejected
+        s, b = _http_get_json(port, "/health", token=None)
+        assert s == 401
+        # wrong token rejected
+        s, b = _http_get_json(port, "/health", token="wrong")
+        assert s == 401
+        # authenticated health ok
+        s, b = _http_get_json(port, "/health", token=token)
+        assert s == 200
+        assert b["ok"] is True
+        assert b["mode"] == "public_read_only"
+
+        # unauthenticated mcp rejected
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=None)
+        assert s == 401
+        # wrong token mcp rejected
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token="wrong")
+        assert s == 401
+
+        # authenticated tools/list exposes exactly two tools
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=token)
+        assert s == 200
+        names = [t["name"] for t in b["result"]["tools"]]
+        assert names == ["public_health", "public_echo_message"]
+
+        # valid echo
+        s, b = _http_post_json(port, {
+            "jsonrpc": "2.0", "method": "tools/call", "id": 2,
+            "params": {"name": "public_echo_message", "arguments": {"message": "hi", "nonce": "n1", "channel": "chatgpt_mcp_canary"}}
+        }, token=token)
+        result = json.loads(b["result"]["content"][0]["text"])
+        assert result["ok"] is True and result["ack"] is True and result["nonce"] == "n1"
+
+        # invalid args rejected
+        s, b = _http_post_json(port, {
+            "jsonrpc": "2.0", "method": "tools/call", "id": 3,
+            "params": {"name": "public_echo_message", "arguments": {"message": "hi", "nonce": "n1", "channel": "bad"}}
+        }, token=token)
+        result = json.loads(b["result"]["content"][0]["text"])
+        assert result["ok"] is False and result["reason"] == "invalid_arguments"
+
+        # unknown tool rejected
+        s, b = _http_post_json(port, {
+            "jsonrpc": "2.0", "method": "tools/call", "id": 4,
+            "params": {"name": "submit_chatgpt_task", "arguments": {}}
+        }, token=token)
+        result = json.loads(b["result"]["content"][0]["text"])
+        assert result["ok"] is False and result["reason"] == "tool_not_allowed"
+
+        # local token is not accepted as substitute
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 5}, token="local-mcp-token")
+        assert s == 401
+    finally:
+        _stop_proc(proc)
+        assert proc.poll() is not None
+        # No persistent side effects in isolated cwd.
+        assert list(tmp_path.glob('*.db')) == []
+        assert list(tmp_path.glob('**/*.db')) == []
+
+
+def test_e2e_public_cli_ignores_false_skip_dotenv_and_does_not_load_sentinel(tmp_path):
+    # Parent env tries to disable skip; public entrypoint must force it and must not load .env sentinel.
+    # Create isolated cwd with harmless sentinel .env; run with cwd=tmp_path so any accidental local loading
+    # would be visible if code used cwd (it doesn't) — this mainly proves OPENCODE_SKIP_DOTENV is forced.
+    (tmp_path / ".env").write_text("PUBLIC_MODE_SENTINEL=loaded\nMCP_AUTH_TOKEN=leaked\n", encoding="utf-8")
+    token = "e2e-public-token"
+    proc = _start_public_cli_subprocess(
+        env_overrides={"PUBLIC_MCP_AUTH_TOKEN": token, "OPENCODE_SKIP_DOTENV": "0", "PUBLIC_MODE_SENTINEL": ""},
+        cwd=str(tmp_path),
+    )
+    try:
+        port = _wait_for_port(proc)
+        # Service is up (meaning it didn't crash) and uses the explicit public token, not .env.
+        s, b = _http_get_json(port, "/health", token=token)
+        assert s == 200
+        # The local token from fake .env must not be accepted.
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token="leaked")
+        assert s == 401
+    finally:
+        _stop_proc(proc)
+        assert proc.poll() is not None
+
+
+def test_e2e_public_cli_does_not_accept_local_token_env(tmp_path):
+    # Even if MCP_AUTH_TOKEN is present in environment, public mode must require PUBLIC_MCP_AUTH_TOKEN.
+    proc = _start_public_cli_subprocess(
+        env_overrides={"PUBLIC_MCP_AUTH_TOKEN": "", "MCP_AUTH_TOKEN": "local-only"},
+        cwd=str(tmp_path),
+    )
+    try:
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode != 0
+        combined = out + err
+        assert "PUBLIC_MCP_AUTH_TOKEN is required" in combined
+        assert "local-only" not in combined
+    finally:
+        _stop_proc(proc)
