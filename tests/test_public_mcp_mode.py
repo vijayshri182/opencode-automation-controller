@@ -577,22 +577,52 @@ def _start_public_cli_subprocess(*, env_overrides: dict, args: list[str] | None 
     return proc
 
 
-def _wait_for_port(proc: subprocess.Popen, timeout: float = 10.0) -> int:
+def _start_output_reader(proc: subprocess.Popen):
+    """Drain stdout/stderr in background threads to avoid pipe deadlock and allow bounded waits."""
+    import queue, threading
+    q: "queue.Queue[str]" = queue.Queue()
+    def _read(stream, label):
+        try:
+            for line in iter(stream.readline, ''):
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+    threading.Thread(target=_read, args=(proc.stdout, 'stdout'), daemon=True).start()
+    threading.Thread(target=_read, args=(proc.stderr, 'stderr'), daemon=True).start()
+    return q
+
+
+def _wait_for_port(proc: subprocess.Popen, timeout: float = 10.0, output_queue=None) -> int:
+    """Bounded wait for startup line. Never blocks indefinitely on readline()."""
+    import queue
+    if output_queue is None:
+        output_queue = _start_output_reader(proc)
     deadline = _time.time() + timeout
     out = ""
     while _time.time() < deadline:
         if proc.poll() is not None:
-            rest = (proc.stdout.read() or "") + (proc.stderr.read() or "")
-            raise RuntimeError(f"process exited early code={proc.returncode} output={out + rest}")
-        line = proc.stdout.readline()
+            # drain remaining queued output
+            while True:
+                try:
+                    out += output_queue.get_nowait()
+                except Exception:
+                    break
+            raise RuntimeError(f"process exited early code={proc.returncode} output={out}")
+        try:
+            line = output_queue.get(timeout=0.1)
+        except queue.Empty:
+            line = None
         if line:
             out += line
             # expected: "Public-safe MCP server starting on http://127.0.0.1:PORT"
             if "http://127.0.0.1:" in line:
                 port = int(line.strip().rsplit(":", 1)[-1])
-                return port
-        else:
-            _time.sleep(0.05)
+                return port, output_queue
     raise RuntimeError(f"timeout waiting for port; output={out}")
 
 
@@ -677,7 +707,7 @@ def test_e2e_public_cli_authenticated_flow_and_rejections(tmp_path):
     token = "e2e-public-token"
     proc = _start_public_cli_subprocess(env_overrides={"PUBLIC_MCP_AUTH_TOKEN": token}, cwd=str(tmp_path))
     try:
-        port = _wait_for_port(proc)
+        port, _q = _wait_for_port(proc)
         # unauthenticated health rejected
         s, b = _http_get_json(port, "/health", token=None)
         assert s == 401
@@ -749,7 +779,7 @@ def test_e2e_public_cli_ignores_false_skip_dotenv_and_does_not_load_sentinel(tmp
         cwd=str(tmp_path),
     )
     try:
-        port = _wait_for_port(proc)
+        port, _q = _wait_for_port(proc)
         # Service is up (meaning it didn't crash) and uses the explicit public token, not .env.
         s, b = _http_get_json(port, "/health", token=token)
         assert s == 200
@@ -775,3 +805,98 @@ def test_e2e_public_cli_does_not_accept_local_token_env(tmp_path):
         assert "local-only" not in combined
     finally:
         _stop_proc(proc)
+
+def test_wait_for_port_times_out_when_startup_line_never_emitted():
+    # Regression: must not block indefinitely if process stays alive but never emits expected line.
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", "import time\nprint('not-the-line', flush=True)\ntime.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        started = _time.time()
+        with pytest.raises(RuntimeError) as ei:
+            _wait_for_port(proc, timeout=0.5)
+        elapsed = _time.time() - started
+        assert "timeout waiting for port" in str(ei.value)
+        assert elapsed < 5.0
+        assert proc.poll() is None  # process still alive; caller/test owns cleanup
+    finally:
+        _stop_proc(proc)
+        assert proc.poll() is not None
+
+def _copy_public_package_layout(tmp_path: Path) -> Path:
+    """Copy the real opencode_bridge package into an isolated temp layout.
+
+    Layout: <tmp_path>/src/opencode_bridge/...
+    config.py resolves .env as <tmp_path>/.env (parent.parent.parent from config.py).
+    """
+    import shutil
+    src_root = Path(__file__).resolve().parent.parent / "src" / "opencode_bridge"
+    dst = tmp_path / "src" / "opencode_bridge"
+    shutil.copytree(src_root, dst)
+    return tmp_path
+
+
+def test_e2e_public_cli_ignores_dotenv_at_config_resolved_path_in_isolated_layout(tmp_path):
+    # Exact .env path resolved by config.py: <layout_root>/.env for <layout_root>/src/opencode_bridge/config.py
+    layout = _copy_public_package_layout(tmp_path / "layout")
+    resolved_env = layout / ".env"
+    assert resolved_env == (layout / "src" / "opencode_bridge" / "config.py").resolve().parent.parent.parent / ".env"
+    # Harmless sentinel only (no secrets).
+    resolved_env.write_text("PUBLIC_MODE_SENTINEL=loaded\nMCP_AUTH_TOKEN=dotenv-local-token\n", encoding="utf-8")
+
+    token = "e2e-public-token"
+    e = os.environ.copy()
+    for k in list(e.keys()):
+        if k.upper() in {"MCP_AUTH_TOKEN", "PUBLIC_MCP_AUTH_TOKEN", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD", "PUBLIC_MODE_SENTINEL"}:
+            e.pop(k, None)
+    e["PYTHONPATH"] = str(layout / "src")
+    e["PYTHONUNBUFFERED"] = "1"
+    e["OPENCODE_SKIP_DOTENV"] = "0"  # must be overridden by actual entrypoint
+    e["PUBLIC_MCP_AUTH_TOKEN"] = token
+
+    # Launch actual module entrypoint from isolated layout.
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-m", "opencode_bridge.public_mcp_cli", "--host", "127.0.0.1", "--port", "0"],
+        cwd=str(layout),
+        env=e,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        port, _q = _wait_for_port(proc, timeout=10.0)
+        # Service started from the actual entrypoint.
+        s, b = _http_get_json(port, "/health", token=token)
+        assert s == 200
+        assert b["mode"] == "public_read_only"
+        # dotenv-loaded local token must NOT be accepted (proves .env not used for auth/config).
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token="dotenv-local-token")
+        assert s == 401
+        # explicit public token works
+        s, b = _http_post_json(port, {"jsonrpc": "2.0", "method": "tools/list", "id": 1}, token=token)
+        assert s == 200
+    finally:
+        _stop_proc(proc)
+        assert proc.poll() is not None
+
+    # Direct observation in same isolated layout: entrypoint module import forces skip and sentinel remains unset.
+    code = (
+        "import os,sys;"
+        "os.environ['OPENCODE_SKIP_DOTENV']='0';"
+        "os.environ.pop('PUBLIC_MODE_SENTINEL', None);"
+        "os.environ.pop('MCP_AUTH_TOKEN', None);"
+        f"sys.path.insert(0, r'{layout / 'src'}');"
+        "import opencode_bridge.public_mcp_cli as m;"
+        "print(os.environ.get('OPENCODE_SKIP_DOTENV'));"
+        "print(os.environ.get('PUBLIC_MODE_SENTINEL'));"
+        "print(os.environ.get('MCP_AUTH_TOKEN'))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], cwd=str(layout), env=e, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    assert lines[0] == "1"      # skip flag forced by entrypoint
+    assert lines[1] == "None"   # sentinel not loaded from resolved .env
+    assert lines[2] == "None"   # dotenv token not loaded
